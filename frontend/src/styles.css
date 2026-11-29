@@ -68,3 +68,14 @@ code{background:#efe9d3;padding:1px 5px;border-radius:5px;font-size:11px}
 .check-row{display:flex;align-items:center;gap:8px;font-weight:600}
 .check-row input{width:auto}
 @media(max-width:700px){.rate-row{grid-template-columns:1fr}}
+
+/* ---------- Appointments, Picked-up status, notifications ---------- */
+.status.picked-up{background:#e3f4f1;color:#0f6657;border-color:#bfe3dc}
+.type-tag{display:inline-block;background:#fff2c7;color:#745600;border:1px solid #ead58e;border-radius:20px;padding:2px 8px;font-size:10px;font-weight:800}
+.bell-btn{display:inline-flex;align-items:center;gap:7px;border:1px solid var(--line);background:#fff;border-radius:20px;padding:8px 12px;font-size:12px;font-weight:700;color:var(--navy)}
+.bell-btn.on{background:var(--greenbg);color:var(--green);border-color:#bfe5cc}
+.bell-btn.denied,.bell-btn.insecure,.bell-btn.unsupported{background:var(--redbg);color:var(--red);border-color:#f1c5c2}
+.bell-btn:disabled{opacity:.6;cursor:wait}
+.filters{grid-template-columns:minmax(200px,1fr) 150px 150px 150px}
+@media(max-width:1000px){.filters{grid-template-columns:1fr 1fr}}
+@media(max-width:650px){.filters{grid-template-columns:1fr}.header-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}header{flex-direction:column}}

@@ -1,4 +1,4 @@
-// Online payments for the Philippines (PHP only).
+// Online payments (Philippines).
 //
 // LIVE mode  : set PAYMONGO_SECRET_KEY in backend/.env. Checkout is hosted by PayMongo, so
 //              card numbers and e-wallet logins never touch this server.

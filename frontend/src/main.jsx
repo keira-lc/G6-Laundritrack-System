@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import './styles.css';
 import ProductArt, { ART_OPTIONS } from './ProductArt.jsx';
 import Icon from './Icon.jsx';
+import { pushState, enablePush, disablePush, syncPush, registerWorker, sendTestPush } from './push.js';
 
 const API = 'http://localhost:5000/api';
 const money = n => '₱' + Number(n || 0).toLocaleString('en-PH', { minimumFractionDigits: 2 });
@@ -10,10 +11,12 @@ const num = n => (Number(n) % 1 === 0 ? String(Number(n)) : Number(n).toFixed(1)
 const UNIT_LABEL = { kg: 'kilo', pc: 'piece', pack: 'pack' };
 const UNIT_SHORT = { kg: 'kg', pc: 'pc', pack: 'pack' };
 const per = (price, unit) => `${money(price)} / ${UNIT_SHORT[unit] || 'pc'}`;
-const METHOD_LABEL = { gcash: 'GCash', maya: 'Maya', grabpay: 'GrabPay', card: 'Card', cod: 'Cash (shop / delivery)' };
+const METHOD_LABEL = { gcash: 'GCash', maya: 'Maya', grabpay: 'GrabPay', card: 'Card', cod: 'Cash (pay at store)' };
 const METHOD_GROUP = { gcash: 'E-wallet', maya: 'E-wallet', grabpay: 'E-wallet', card: 'Card', cod: 'Cash' };
 const CATEGORIES = ['Wash & Fold', 'Bedding & Linens', 'Supplies', 'Pickup & Delivery'];
 const fmtDay = iso => iso ? new Date(iso + 'T00:00:00').toLocaleDateString('en-PH', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }) : '';
+const ORDER_STATUSES = ['Pending', 'Processing', 'Shipped', 'Picked-up', 'Delivered', 'Refunded'];
+const BOOKING_STATUSES = ['Pending', 'Processing', 'Picked-up', 'Delivered', 'Refunded'];
 const isoToday = () => { const d = new Date(); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 10); };
 
 // ---------------------------------------------------------------- API helper
@@ -88,6 +91,8 @@ function Shell({ auth, page, setPage, onLogout }) {
   const [orders, setOrders] = useState([]);
   const [toast, setToast] = useState('');
   const [loadError, setLoadError] = useState('');
+  const [pushStatus, setPushStatus] = useState('off');
+  const [pushBusy, setPushBusy] = useState(false);
 
   const load = async () => {
     try {
@@ -97,19 +102,45 @@ function Shell({ auth, page, setPage, onLogout }) {
   };
   useEffect(() => { load(); const timer = setInterval(load, 5000); return () => clearInterval(timer); }, []);
   const notify = message => { setToast(message); setTimeout(() => setToast(''), 2400); };
-  const pendingPay = dash?.unpaid || 0;
+  const pendingPay = dash?.pending || 0;
+
+  // Web push: new orders and appointments notify this device even when the tab is in the background.
+  useEffect(() => {
+    registerWorker().then(() => pushState()).then(setPushStatus);
+    syncPush(API, '/push', token);
+    const onMessage = e => { if (e.data && e.data.type === 'open-page') setPage('Orders'); };
+    navigator.serviceWorker?.addEventListener('message', onMessage);
+    return () => navigator.serviceWorker?.removeEventListener('message', onMessage);
+  }, []);
+  const PUSH_NOTE = { insecure: 'Notifications need HTTPS or localhost.', unsupported: 'This browser does not support notifications.', denied: 'Notifications are blocked. Allow them from the lock icon next to the address.' };
+  const togglePush = async () => {
+    setPushBusy(true);
+    try {
+      if (pushStatus === 'on') { setPushStatus(await disablePush(API, '/push', token)); notify('Order notifications turned off'); }
+      else if (pushStatus === 'off') { setPushStatus(await enablePush(API, '/push', token)); notify('Order notifications are on for this device'); }
+      else notify(PUSH_NOTE[pushStatus] || 'Notifications are not available.');
+    } catch (e) { notify(e.message); setPushStatus(await pushState()); }
+    finally { setPushBusy(false); }
+  };
+  const testPush = async () => { try { await sendTestPush(API, '/push', token); notify('Test notification sent'); } catch (e) { notify(e.message); } };
 
   return <div className="app">
     <aside>
       <div className="side-brand"><span className="logo-mark"><img src="/logo.png" alt="GARDEN Laundry Hub logo" width="42" height="42"/></span><div><b>GARDEN Laundry Hub</b><small>Admin Operations</small></div></div>
-      <nav aria-label="Main navigation">{NAV.map(([name, icon]) => <button key={name} className={page === name ? 'nav-active' : ''} onClick={() => setPage(name)} aria-current={page === name ? 'page' : undefined}><span className="nav-icon"><Icon name={icon} size={19}/></span><span>{name}</span>{name === 'Orders' && pendingPay > 0 && <em className="nav-badge" aria-label={`${pendingPay} unpaid`}>{pendingPay}</em>}</button>)}</nav>
+      <nav aria-label="Main navigation">{NAV.map(([name, icon]) => <button key={name} className={page === name ? 'nav-active' : ''} onClick={() => setPage(name)} aria-current={page === name ? 'page' : undefined}><span className="nav-icon"><Icon name={icon} size={19}/></span><span>{name}</span>{name === 'Orders' && pendingPay > 0 && <em className="nav-badge" aria-label={`${pendingPay} pending`}>{pendingPay}</em>}</button>)}</nav>
       <div className="side-bottom"><div className="user-chip"><div className="avatar">LA</div><div><b>{auth.user.name}</b><small>Administrator</small></div></div><button className="logout" onClick={onLogout}>Sign out</button></div>
     </aside>
     <main className="content">
       <header>
         <div><p className="eyebrow">OPERATIONS / {page.toUpperCase()}</p><h2>{page}</h2></div>
         <div className="header-actions">
-          {dash && <span className={`mode-chip ${dash.paymentMode}`}>{dash.paymentMode === 'live' ? 'Payments: LIVE' : 'Payments: TEST mode'}</span>}
+          {dash && (
+  <span className={`mode-chip ${dash.paymentMode}`}>
+    {dash.paymentMode === 'live' ? 'Payments: LIVE' : 'Payments: DEMO'}
+  </span>
+)}
+          <button className={`bell-btn ${pushStatus}`} onClick={togglePush} disabled={pushBusy} aria-pressed={pushStatus === 'on'} title={pushStatus === 'on' ? 'Notifications on. Click to turn off' : PUSH_NOTE[pushStatus] || 'Turn on order notifications'}><Icon name="bell" size={16}/><span>{pushStatus === 'on' ? 'Notifications on' : pushStatus === 'denied' ? 'Notifications blocked' : 'Turn on notifications'}</span></button>
+          {pushStatus === 'on' && <button className="icon-btn" onClick={testPush} title="Send a test notification" aria-label="Send a test notification"><Icon name="check" size={16}/></button>}
           <span className="live"><i/> {loadError ? 'API unreachable' : 'System operational'}</span>
           <button className="icon-btn" onClick={load} title="Refresh data" aria-label="Refresh data"><Icon name="refresh" size={18}/></button>
         </div>
@@ -139,8 +170,8 @@ function Dashboard({ dash, products, orders, goto }) {
     <section className="hero"><div><span className="tag">TODAY'S OVERVIEW</span><h3>Keep every laundry order moving.</h3><p>Monitor incoming orders, payments, inventory safety levels, and returns from one accessible workspace.</p></div><div className="hero-ring"><b>{dash.orders}</b><span>orders</span></div></section>
     <section className="stats">{[
       ['Revenue (paid)', money(dash.revenue), 'Confirmed payments only'],
-      ['Total Orders', dash.orders, `${dash.pending} pending`],
-      ['Awaiting payment', dash.unpaid, 'Online or cash not yet received'],
+      ['Total Orders', dash.orders, `${dash.pending} pending · ${dash.bookings || 0} appointments`],
+      ['Awaiting payment', dash.unpaid, 'Supply orders only. Appointments pay at the shop'],
       ['Low Stock', dash.lowStock, 'At or below safety stock']
     ].map(a => <article className="stat" key={a[0]}><span>{a[0]}</span><strong>{a[1]}</strong><small>{a[2]}</small></article>)}</section>
     <section className="grid-2">
@@ -173,6 +204,7 @@ function Catalog({ token, products, reload, notify }) {
   const set = (k, v) => setForm(f => ({ ...f, [k]: v }));
   const categories = useMemo(() => ['All', ...new Set([...CATEGORIES, ...products.map(p => p.category)])], [products]);
   const shown = filter === 'All' ? products : products.filter(p => p.category === filter);
+  const showStock = shown.some(p => p.unit !== 'kg'); // Wash & Fold is booked by appointment, so it has no stock
 
   const submit = async e => {
     e.preventDefault(); setError('');
@@ -203,7 +235,7 @@ function Catalog({ token, products, reload, notify }) {
           <label>Sold per<select value={form.unit} onChange={e => set('unit', e.target.value)}><option value="kg">Kilo (kg)</option><option value="pc">Piece</option><option value="pack">Pack / bottle</option></select></label>
           <label>Price per {unitWord} (₱)<input type="number" min="0.01" step="0.01" value={form.price} onChange={e => set('price', e.target.value)} required placeholder={form.unit === 'kg' ? 'e.g. 250' : ''}/></label>
         </div>
-        {form.unit === 'kg' ? <p className="muted">Per-kilo services are booked by visit date, so they have no stock count. Customers see the rate above and the shop enters the real kilos after weighing.</p> : <div className="form-row">
+        {form.unit === 'kg' ? <p className="muted">Per-kilo services are booked as appointments (no checkout), so they have no stock count. Customers see the rate above and the shop enters the real kilos after weighing.</p> : <div className="form-row">
           <label>Stock<input type="number" min="0" step="1" value={form.stock} onChange={e => set('stock', e.target.value)} required/></label>
           <label>Safety stock<input type="number" min="0" step="1" value={form.safetyStock} onChange={e => set('safetyStock', e.target.value)}/></label>
         </div>}
@@ -220,13 +252,13 @@ function Catalog({ token, products, reload, notify }) {
       <div className="panel">
         <div className="panel-head"><div><h3>Inventory list</h3><p className="muted">Text labels make stock states understandable without color.</p></div>
           <select value={filter} onChange={e => setFilter(e.target.value)} aria-label="Filter by category">{categories.map(c => <option key={c}>{c}</option>)}</select></div>
-        <div className="table-wrap"><table><thead><tr><th>Product</th><th>SKU</th><th>Price</th><th>Min. order</th><th>Stock</th><th>Status</th><th>Actions</th></tr></thead><tbody>{shown.map(p => <tr key={p.id}>
+        <div className="table-wrap"><table><thead><tr><th>Product</th><th>SKU</th><th>Price</th><th>Min. order</th>{showStock && <th>Stock</th>}<th>Status</th><th>Actions</th></tr></thead><tbody>{shown.map(p => <tr key={p.id}>
           <td><div className="row-with-art"><span className="thumb"><ProductArt name={p.imageKey} label={p.altText || p.name}/></span><div><b>{p.name}</b><small>{p.category}</small></div></div></td>
           <td>{p.sku}</td>
           <td><b>{money(p.price)}</b><small>per {UNIT_LABEL[p.unit]}</small></td>
           <td>{num(p.minQty)} {UNIT_SHORT[p.unit]}</td>
-          <td>{p.unit === 'kg' ? '—' : num(p.stock)}</td>
-          <td>{p.unit === 'kg' ? <span className="status ok">Booked by date</span> : p.stock <= p.safetyStock ? <span className="status danger">Low stock</span> : <span className="status ok">In stock</span>}</td>
+          {showStock && <td>{p.unit === 'kg' ? '' : num(p.stock)}</td>}
+          <td>{p.unit === 'kg' ? <span className="status ok">Appointment only</span> : p.stock <= p.safetyStock ? <span className="status danger">Low stock</span> : <span className="status ok">In stock</span>}</td>
           <td><button className="link" onClick={() => edit(p)}>Edit</button><button className="link danger-text" onClick={() => del(p)}>Delete</button></td>
         </tr>)}</tbody></table>{!shown.length && <div className="empty">No products in this category.</div>}</div>
       </div>
@@ -237,53 +269,63 @@ function Catalog({ token, products, reload, notify }) {
 // ---------------------------------------------------------------- Orders
 function Orders({ token, orders, reload, notify, paymentMode }) {
   const [open, setOpen] = useState(null);
+  const [typeFilter, setTypeFilter] = useState('All');
   const [statusFilter, setStatusFilter] = useState('All');
   const [payFilter, setPayFilter] = useState('All');
   const [query, setQuery] = useState('');
+  const isBooking = o => o.orderType === 'booking';
 
   const shown = orders.filter(o =>
+    (typeFilter === 'All' || (typeFilter === 'Appointments' ? isBooking(o) : !isBooking(o))) &&
     (statusFilter === 'All' || o.status === statusFilter) &&
     (payFilter === 'All' || o.payment === payFilter) &&
     (!query || `${o.id} ${o.customer}`.toLowerCase().includes(query.toLowerCase())));
 
   const run = async (fn, message) => { try { await fn(); reload(); notify(message); } catch (x) { notify(x.message); } };
-  const setStatus = (id, status) => run(() => api(token, `/orders/${id}/status`, { method: 'PATCH', body: JSON.stringify({ status }) }), 'Order status updated');
-  const setPayment = (id, status) => run(() => api(token, `/orders/${id}/payment`, { method: 'PATCH', body: JSON.stringify({ status }) }), status === 'Paid' ? 'Marked as paid' : 'Payment status updated');
+  const setStatus = (id, status) => run(() => api(token, `/orders/${id}/status`, { method: 'PATCH', body: JSON.stringify({ status }) }), 'Status updated · customer notified');
+  const setPayment = (id, status) => run(() => api(token, `/orders/${id}/payment`, { method: 'PATCH', body: JSON.stringify({ status }) }), status === 'Paid' ? 'Cash received · customer notified' : 'Payment status updated');
   const ship = id => run(() => api(token, `/orders/${id}/shipping`, { method: 'POST', body: JSON.stringify({}) }), 'Shipping label + tracking simulated');
   const refund = o => {
-    const online = o.paymentMethod !== 'cod' && o.payment === 'Paid';
+    const online = !isBooking(o) && o.paymentMethod !== 'cod' && o.payment === 'Paid';
     if (!confirm(`Refund ${o.id}?` + (online ? '\n\nThis marks the order as refunded here. Online payments must also be refunded in your PayMongo dashboard.' : ''))) return;
     run(() => api(token, `/orders/${o.id}/refund`, { method: 'POST' }), 'Refund processed');
   };
   const weight = o => o.lines.filter(l => l.unit === 'kg').reduce((s, l) => s + l.quantity, 0);
   const visits = o => [...new Set(o.lines.map(l => l.bookingDate).filter(Boolean))].map(fmtDay).join(' · ');
+  const canCollect = o => ['Pending', 'Failed'].includes(o.payment) && o.status !== 'Refunded';
 
   return <section>
-    <div className="section-title"><div><p className="eyebrow">ORDER LIFECYCLE</p><h3>Orders</h3></div><span className="helper">Pending → Processing → Shipped → Delivered · Refunds supported</span></div>
-    {paymentMode === 'sandbox' && <p className="notice">Payments are in TEST mode: GCash, Maya, GrabPay and card orders use the simulated payment screen. Add a PayMongo key to the backend to accept real payments.</p>}
+    <div className="section-title"><div><p className="eyebrow">ORDER LIFECYCLE</p><h3>Orders &amp; appointments</h3></div><span className="helper">Appointments: Pending → Processing → Picked-up → Delivered · Refunded</span></div>
+    {paymentMode === 'sandbox' && <p className="notice">GCash, Maya, GrabPay and card orders use the simulated payment screen.</p>}
     <div className="filters">
       <label>Search<input value={query} onChange={e => setQuery(e.target.value)} placeholder="Order number or customer"/></label>
-      <label>Order status<select value={statusFilter} onChange={e => setStatusFilter(e.target.value)}>{['All', 'Pending', 'Processing', 'Shipped', 'Delivered', 'Refunded'].map(s => <option key={s}>{s}</option>)}</select></label>
+      <label>Type<select value={typeFilter} onChange={e => setTypeFilter(e.target.value)}>{['All', 'Appointments', 'Supply orders'].map(s => <option key={s}>{s}</option>)}</select></label>
+      <label>Order status<select value={statusFilter} onChange={e => setStatusFilter(e.target.value)}>{['All', ...ORDER_STATUSES].map(s => <option key={s}>{s}</option>)}</select></label>
       <label>Payment<select value={payFilter} onChange={e => setPayFilter(e.target.value)}>{['All', 'Pending', 'Paid', 'Failed', 'Refunded'].map(s => <option key={s}>{s}</option>)}</select></label>
     </div>
     <div className="panel table-panel"><div className="table-wrap"><table><thead><tr><th>Order</th><th>Customer</th><th>Total</th><th>Payment</th><th>Status</th><th>Tracking</th><th>Actions</th></tr></thead><tbody>{shown.map(o => <React.Fragment key={o.id}>
       <tr>
-        <td><button className="link order-toggle" onClick={() => setOpen(open === o.id ? null : o.id)} aria-expanded={open === o.id}>{open === o.id ? '▾' : '▸'} {o.id}</button><small>{o.items} line(s){weight(o) ? ` · ${num(weight(o))} kg` : ''}</small>{visits(o) && <small className="visit-date">Visit: {visits(o)}</small>}</td>
-        <td>{o.customer}<small>{o.customerPhone ? `${o.customerPhone} · ` : ''}{o.address}</small></td>
-        <td><b>{money(o.total)}</b></td>
-        <td><b>{METHOD_LABEL[o.paymentMethod] || o.paymentMethod}</b><PayStatus s={o.payment}/></td>
-        <td><select value={o.status} onChange={e => setStatus(o.id, e.target.value)} aria-label={'Status for ' + o.id}>{['Pending', 'Processing', 'Shipped', 'Delivered', 'Refunded'].map(s => <option key={s}>{s}</option>)}</select></td>
-        <td>{o.tracking || <span className="muted">Not assigned</span>}</td>
+        <td><button className="link order-toggle" onClick={() => setOpen(open === o.id ? null : o.id)} aria-expanded={open === o.id}>{open === o.id ? '▾' : '▸'} {o.id}</button>{isBooking(o) ? <small><span className="type-tag">Appointment</span></small> : <small>{o.items} line(s)</small>}{visits(o) && <small className="visit-date">Visit: {visits(o)}</small>}</td>
+        <td>{o.customer}<small>{o.customerPhone ? `${o.customerPhone} · ` : ''}{o.address}</small>{o.location && <small><a href={`https://www.openstreetmap.org/?mlat=${o.location.lat}&mlon=${o.location.lng}#map=18/${o.location.lat}/${o.location.lng}`} target="_blank" rel="noopener noreferrer">📍 Pinned location{o.location.accuracy != null ? ` (±${o.location.accuracy} m)` : ''}</a></small>}</td>
+        <td>{isBooking(o) ? <span className="muted">No total</span> : <b>{money(o.total)}</b>}</td>
+        <td>{isBooking(o) ? <><b>Pay at the shop</b>{o.payment === 'Paid' ? <span className="status pay-paid">Cash received</span> : <PayStatus s={o.payment}/>}</> : <><b>{METHOD_LABEL[o.paymentMethod] || o.paymentMethod}</b><PayStatus s={o.payment}/></>}</td>
+        <td><select value={o.status} onChange={e => setStatus(o.id, e.target.value)} aria-label={'Status for ' + o.id}>{(isBooking(o) ? BOOKING_STATUSES : ORDER_STATUSES).map(s => <option key={s}>{s}</option>)}</select></td>
+        <td>{isBooking(o) ? <span className="muted">—</span> : o.tracking || <span className="muted">Not assigned</span>}</td>
         <td><div className="row-actions">
-          {['Pending', 'Failed'].includes(o.payment) && o.status !== 'Refunded' && <button className="small-btn good" onClick={() => setPayment(o.id, 'Paid')}>{o.paymentMethod === 'cod' ? 'Cash received' : 'Mark paid'}</button>}
-          <button className="small-btn" onClick={() => ship(o.id)} disabled={o.status === 'Refunded'}>Shipping label</button>
+          {canCollect(o) && <button className="small-btn good" onClick={() => setPayment(o.id, 'Paid')}>{o.paymentMethod === 'cod' ? 'Cash received' : 'Mark paid'}</button>}
+          {isBooking(o)
+            ? <button className="small-btn" onClick={() => setStatus(o.id, 'Picked-up')} disabled={['Picked-up', 'Delivered', 'Refunded'].includes(o.status)}>Picked-up</button>
+            : <button className="small-btn" onClick={() => ship(o.id)} disabled={o.status === 'Refunded'}>Shipping label</button>}
           <button className="small-btn" onClick={() => refund(o)} disabled={o.status === 'Refunded'}>Refund</button>
         </div></td>
       </tr>
       {open === o.id && <tr className="detail-row"><td colSpan="7"><div className="order-detail">
-        <b>Items</b>
-        {o.lines.length ? o.lines.map((l, i) => <div className="detail-line" key={i}><span>{l.name}{l.variant ? ` · ${l.variant}` : ''}{l.bookingDate && <small className="visit-date">Visit: {fmtDay(l.bookingDate)}</small>}{l.discountPct > 0 && <small className="promo-tag">{l.promoTitle || 'Promo'} · {num(l.discountPct)}% off</small>}</span><span>{num(l.quantity)} {UNIT_SHORT[l.unit] || 'pc'} × {money(l.unitPrice)}</span><b>{money(l.subtotal)}</b></div>) : <span className="muted">No line items recorded.</span>}
-        {o.lines.some(l => l.unit === 'kg') && <WeightEditor token={token} order={o} reload={reload} notify={notify}/>}
+        <b>{isBooking(o) ? 'Appointment' : 'Items'}</b>
+        {o.lines.length ? o.lines.map((l, i) => isBooking(o)
+          ? <div className="detail-line" key={i}><span>{l.name}{l.variant ? ` · ${l.variant}` : ''}{l.bookingDate && <small className="visit-date">Visit: {fmtDay(l.bookingDate)}</small>}{l.discountPct > 0 && <small className="promo-tag">{l.promoTitle || 'Promo'} · {num(l.discountPct)}% off at the shop</small>}</span><span>Rate {money(l.unitPrice)} / kg</span><span className="muted">Weighed at the shop</span></div>
+          : <div className="detail-line" key={i}><span>{l.name}{l.variant ? ` · ${l.variant}` : ''}</span><span>{num(l.quantity)} {UNIT_SHORT[l.unit] || 'pc'} × {money(l.unitPrice)}</span><b>{money(l.subtotal)}</b></div>) : <span className="muted">No line items recorded.</span>}
+        {isBooking(o) && <small className="muted">No payment is taken online. Mark <b>Cash received</b> once the customer pays at the shop.</small>}
+        {o.location && <small className="muted">Delivery pin: {o.location.lat.toFixed(6)}, {o.location.lng.toFixed(6)}{o.location.accuracy != null ? ` · accuracy about ${o.location.accuracy} m` : ''} · <a href={`https://www.openstreetmap.org/?mlat=${o.location.lat}&mlon=${o.location.lng}#map=18/${o.location.lat}/${o.location.lng}`} target="_blank" rel="noopener noreferrer">Open on map</a></small>}
         {o.payment_ref && <small className="muted">Payment reference: {o.payment_ref}{o.paid_at ? ` · paid ${new Date(o.paid_at).toLocaleString('en-PH')}` : ''}</small>}
       </div></td></tr>}
     </React.Fragment>)}</tbody></table>{!shown.length && <div className="empty">No orders match these filters.</div>}</div></div>
@@ -301,28 +343,12 @@ function RateEditor({ token, products, reload, notify }) {
     try { await api(token, `/products/${p.id}/price`, { method: 'PATCH', body: JSON.stringify({ price }) }); setDraft(d => { const n = { ...d }; delete n[p.id]; return n; }); reload(); notify(`${p.name} is now ${money(price)} per kilo`); }
     catch (x) { notify(x.message); }
   };
-  return <article className="panel rate-panel"><div className="panel-head"><div><p className="eyebrow">SERVICE RATES</p><h3>Price per kilo</h3></div><span className="helper">Customers book a visit date; the shop weighs the laundry and bills by this rate.</span></div>
+  return <article className="panel rate-panel"><div className="panel-head"><div><p className="eyebrow">SERVICE RATES</p><h3>Price per kilo</h3></div><span className="helper">Customers book a visit date (no checkout); the shop weighs the laundry and bills by this rate in cash.</span></div>
     <div className="rate-grid">{services.map(p => <div className="rate-row" key={p.id}>
       <div className="row-with-art"><span className="thumb"><ProductArt name={p.imageKey} label={p.altText || p.name}/></span><div><b>{p.name}</b><small>1 kg = {money(draft[p.id] ?? p.price)}</small></div></div>
       <label className="rate-input"><span>₱ per kg</span><input type="number" min="1" step="1" value={draft[p.id] ?? p.price} onChange={e => setDraft(d => ({ ...d, [p.id]: e.target.value }))} aria-label={`Price per kilo for ${p.name}`}/></label>
       <button className="small-btn good" onClick={() => save(p)} disabled={draft[p.id] === undefined || Number(draft[p.id]) === p.price || !(Number(draft[p.id]) > 0)}>Save rate</button>
     </div>)}</div></article>;
-}
-
-// After weighing the laundry at the shop, enter the real kilos. The total follows the saved rate and promo.
-function WeightEditor({ token, order, reload, notify }) {
-  const kgLines = order.lines.filter(l => l.unit === 'kg');
-  const locked = ['Paid', 'Refunded'].includes(order.payment);
-  const [w, setW] = useState(() => Object.fromEntries(kgLines.map(l => [l.id, String(l.quantity)])));
-  const changed = kgLines.some(l => Number(w[l.id]) !== l.quantity);
-  const save = async () => {
-    try { await api(token, `/orders/${order.id}/weights`, { method: 'PATCH', body: JSON.stringify({ weights: kgLines.map(l => ({ lineId: l.id, quantity: Number(w[l.id]) })) }) }); reload(); notify('Weights saved and total updated'); }
-    catch (x) { notify(x.message); }
-  };
-  return <div className="weight-editor"><b>Actual weight (after weighing)</b>
-    {kgLines.map(l => <label key={l.id}><span>{l.name}</span><input type="number" min="0.5" step="0.5" value={w[l.id] ?? ''} disabled={locked} onChange={e => setW(v => ({ ...v, [l.id]: e.target.value }))} aria-label={`Weight in kg for ${l.name}`}/><em>kg</em></label>)}
-    {locked ? <small className="muted">Weights are locked once the payment is recorded.</small> : <button className="small-btn good" onClick={save} disabled={!changed}>Save weights</button>}
-  </div>;
 }
 
 // ---------------------------------------------------------------- Promos
@@ -348,7 +374,7 @@ function Promos({ token, notify }) {
   const del = async p => { if (!confirm(`Delete "${p.title}"?`)) return; try { await api(token, '/promos/' + p.id, { method: 'DELETE' }); load(); notify('Promo deleted'); } catch (x) { notify(x.message); } };
   const toggle = async p => { try { await api(token, '/promos/' + p.id, { method: 'PUT', body: JSON.stringify({ ...p, active: !p.active }) }); load(); notify(p.active ? 'Promo switched off' : 'Promo switched on'); } catch (x) { notify(x.message); } };
   return <section>
-    <div className="section-title"><div><p className="eyebrow">PROMOTIONS</p><h3>Promos</h3></div><span className="helper">Shown on the customer site and applied automatically to Wash & Dry bookings whose visit date falls inside the promo dates.</span></div>
+    <div className="section-title"><div><p className="eyebrow">PROMOTIONS</p><h3>Promos</h3></div><span className="helper">Shown on the customer site and noted on Wash & Dry appointments whose visit date falls inside the promo dates.</span></div>
     <div className="catalog-grid">
       <form className="panel form-panel" onSubmit={submit}>
         <h3>{editing ? 'Edit promo' : 'Add promo'}</h3>

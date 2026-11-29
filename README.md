@@ -1,6 +1,6 @@
-# GARDEN Laundry Hub — Admin + Customer Web Store
+# GARDEN Laundry Hub — Admin + Customer Web 
 
-A laundry operations admin dashboard and customer-facing responsive web storefront branded GARDEN Laundry Hub, with the headline “Wash....Dry....and Fold”. The storefront retains the supplied mobile-client design style and adapts across phone, tablet, laptop, desktop, and TV-sized displays.
+A laundry operations admin dashboard and customer-facing responsive web storefront branded GARDEN Laundry Hub,“Wash....Dry....and Fold”. The storefront retains the supplied mobile-client design style and adapts across different displays.
 
 ## Stack
 - Frontend: React + Vite
@@ -20,8 +20,8 @@ Tables:
 - `customers` — customer profile fields, unique email, and nullable bcrypt password hash for customer accounts
 - `products` — SKU, category, price, **unit (kg / pc / pack)**, minimum order, stock, safety stock, **picture key**, alt text
 - `product_variants` — product sizes/colors/variants
-- `orders` — order lifecycle, **payment method / status / reference**, tracking, returns/refunds
-- `order_items` — products, **decimal quantities (e.g. 2.5 kg)** and units belonging to orders
+- `orders` — order lifecycle, payment method / status / reference, tracking, returns/refunds
+- `order_items` — products, and units belonging to orders
 
 ```
 PORT=5000
@@ -30,13 +30,13 @@ DB_PORT=3306
 DB_NAME=laundritrack
 DB_USER=root
 DB_PASSWORD=
-JWT_SECRET=
+JWT_SECRET=9a8432beac2d194a45b4ac8a199811fadf2745c24bffc61c1fd88546f63470e
 STORE_URL=http://localhost:5173
 PAYMONGO_SECRET_KEY=
 PAYMONGO_WEBHOOK_SECRET=
 ```
 
-## Demo login
+## Admin login
 - Email: `admin@laundritrack.local`
 - Password: `Admin@12345`
 - MFA code: `123456`
@@ -94,25 +94,11 @@ The `customer-web/` folder contains the responsive customer storefront (React + 
 ### Mobile UI and checkout usability
 The customer website retains the supplied mobile-client design and uses a responsive card catalog, category chips, persistent bottom navigation, clear stock/price labels, visible form labels, keyboard focus indicators, and text labels for order status. The main purchase path is catalog → add to cart → sign in (if needed) → checkout → place order. Profile and order history are available from the bottom navigation. Product prices and stock are always validated by the backend during checkout; client-side cart totals are for preview only.
 
-For testing on a physical phone connected to the same Wi-Fi, replace `localhost` in `customer-web/.env` with your computer's LAN IPv4 address and ensure Windows Firewall allows the Vite and API ports on your private network. Do not expose this development server to the public internet.
+## Update: online payments
 
+Add `STORE_URL`, `PAYMONGO_SECRET_KEY` and `PAYMONGO_WEBHOOK_SECRET` to `backend/.env` (see `backend/.env`).
 
-## Update: per-kilo pricing, product pictures, PH online payments
-
-### Upgrading an existing database
-Run `backend/database/per-kilo-and-payments-migration.sql` once in phpMyAdmin (after the earlier migrations). It adds the new columns, switches Wash & Fold to per-kilo pricing (Regular ₱250/kg, Express ₱350/kg) and adds a few sample products. A fresh install only needs `laundritrack.sql`, which already includes everything. Add `STORE_URL`, `PAYMONGO_SECRET_KEY` and `PAYMONGO_WEBHOOK_SECRET` to `backend/.env` (see `backend/.env.example`). No new npm packages were added.
-
-### Per-kilo pricing
-- Each product is sold **per kilo, per piece or per pack**. Set this in Admin > Catalog (“Sold per”).
-- Per-kilo items (Wash & Fold Regular and Express) are ordered in **0.5 kg steps** with a per-product minimum (default 1 kg, maximum 50 kg per order). Pieces and packs are whole numbers.
-- The server recalculates every line (price × quantity) at checkout, so the cart total is a preview only.
-- For per-kilo services, the Stock / Safety stock numbers mean **kilograms of capacity**.
-- Change any price or unit in the admin Catalog (Wash & Dry rates also have a quick editor at the top).
-
-### Product pictures
-Every product has a picture key (shirt, pants, dress, folded-clothes basket, express basket, comforter, towels, laundry bag, detergent, fabric conditioner). Wash & Fold, Express, comforter and towels use built-in vector illustrations (`ProductArt.jsx`); shirt, pants, dress, laundry bag, detergent and fabric conditioner use real photos in `public/products/` (all fitted to the same square frame). Admin picks the picture in the product form with a live preview. The GARDEN Laundry Hub logo is `public/logo.png` (favicon: `public/favicon.png`) in both apps.
-
-### Online payments (Philippines only, PHP)
+### Online payments (Philippines)
 Methods: **GCash, Maya, GrabPay, credit/debit card (Visa/Mastercard)** and **cash on delivery**.
 - Mobile numbers must be Philippine numbers (`09XXXXXXXXX` or `+639XXXXXXXXX`); all amounts are in PHP.
 - **Live mode:** set `PAYMONGO_SECRET_KEY` (use the `sk_test_…` key first). The customer is redirected to PayMongo's hosted checkout, so card and wallet details never touch this system. When they return, the server asks PayMongo whether the payment succeeded and marks the order Paid. To also handle customers who close the tab after paying, add a PayMongo webhook to `https://YOUR-DOMAIN/api/webhooks/paymongo` for the event `checkout_session.payment.paid` and put its signing secret in `PAYMONGO_WEBHOOK_SECRET` (needs a public HTTPS address).
@@ -125,23 +111,31 @@ Methods: **GCash, Maya, GrabPay, credit/debit card (Visa/Mastercard)** and **cas
 - Orders: payment method and status, expandable item list with kilograms, search and status/payment filters, **Cash received / Mark paid** button, refund notice for online payments (refund the money itself in PayMongo).
 - Dashboard: paid revenue by payment method, “Awaiting payment” count, payment mode badge. Administration: payment setup panel.
 
-### Not covered / to know
-- Live PayMongo calls were written to PayMongo's Checkout Session API but could not be tested against the real service here. Test with `sk_test_…` keys before going live.
-- Refunds in the admin only update this system; they do not return money through PayMongo.
-- There is no automatic order cancellation / stock release for abandoned unpaid online orders yet.
-
-
-## Update: show/hide password, Towels & Linens per piece, new logo
-- Admin login and customer sign in / sign up have an eye button to show or hide the typed password.
-- **Existing database:** run `backend/database/towels-per-piece-migration.sql` once to make Towels & Linens per piece (₱60/pc by default, editable in Admin > Catalog). New installs get this from `laundritrack.sql`.
-- Replace the logo by overwriting `public/logo.png` and `public/favicon.png` in `frontend` and `customer-web`.
 
 ## Update: landing page, promos, and date booking
-- **Existing database:** run `backend/database/booking-promos-migration.sql` once in phpMyAdmin. It adds the booking date / promo columns, the `promos` table (12.12 Promo 12% off, Christmas Promo 25% off), and removes the Dry Cleaning products. New installs get all of this from `laundritrack.sql`.
+- **Existing database:** run `backend/database/booking-promos-migration.sql` once in phpMyAdmin. It adds the booking date / promo columns, the `promos` table (12.12 Promo 12% off, Christmas Promo 25% off). New installs get all of this from `laundritrack.sql`.
 - **Customer web:** new Home (landing) page with the GARDEN logo, services, how-it-works, phone and address. The old shop header is replaced by a promo banner. Wash & Dry (Regular / Express) is booked by choosing a visit date from a calendar; the rate per kilo (for example 1 kg = ₱250) is fixed on screen and the shop weighs the laundry on the visit date. Bookings are paid at the shop.
 - **Promos:** apply automatically to Wash & Dry bookings whose visit date falls inside the promo dates (bigger discount wins). Manage them in Admin > Promos.
 - **Admin:** Catalog > Service rates edits the price per kilo; Orders shows visit dates and lets you enter the real weight after weighing (total updates with the rate and promo).
 
-## Update: whole-number stock, live refresh
-- **Existing database:** run `backend/database/stock-whole-numbers-migration.sql` once. Stock and safety stock are now whole numbers (kilos for orders still use 0.5 steps).
-- The customer site re-reads the catalog, prices, stock and promos every 20 seconds and whenever the tab is shown again, so admin edits appear without reloading. The admin dashboard already refreshes every 5 seconds.
+## Update: Geolocation Web API
+
+**What it does:** at checkout, **Use my current location** asks the browser for the customer's position (the browser shows its own permission prompt). The pin is saved with the order and shown to the admin, who can open it on a map. The delivery address is also filled in automatically when the reverse-geocoding service is reachable.
+
+**Denied / failed permission handling (shown to the customer, never blocks the order):**
+
+| Result | What the customer sees |
+|---|---|
+| Permission denied | "Location access is blocked" + how to allow it, and the address box stays usable |
+| Timeout / position unavailable | Short explanation, retry button, or type the address |
+| Not HTTPS or localhost | Explains that browsers only share location on secure pages |
+| Browser without Geolocation | Tells the customer to type the address |
+
+
+## Update: appointments, Picked-up status
+
+**Wash & Fold (Regular / Express) is now an appointment, not a purchase.**
+- On the customer site, pick a visit date and tap **Book appointment**. There is no cart, no checkout and no payment. The booking goes straight to **Orders** as an *Appointment* (Pending).
+- In the admin **Orders** screen an appointment has no total. Statuses: Pending, Processing, Picked-up, Delivered, Refunded. Main actions: **Cash received**, **Picked-up**, **Refund**.
+- Other products (supplies, towels) still use the cart and checkout: pay online (GCash, Maya, GrabPay, card) or **pay at the store**. Supply orders also have the Shipped status.
+- Admin **Catalog**: the Wash & Fold inventory list no longer shows a Stock column.

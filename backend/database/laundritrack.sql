@@ -84,16 +84,20 @@ INSERT INTO `customers` (`id`, `full_name`, `title`, `gender`, `pronouns`, `emai
 CREATE TABLE `orders` (
   `id` int(10) UNSIGNED NOT NULL,
   `order_number` varchar(30) NOT NULL,
+  `order_type` enum('order','booking') NOT NULL DEFAULT 'order',
   `customer_id` int(10) UNSIGNED DEFAULT NULL,
   `items_count` int(11) NOT NULL DEFAULT 0,
   `total` decimal(10,2) NOT NULL DEFAULT 0.00,
-  `status` enum('Pending','Processing','Shipped','Delivered','Refunded') NOT NULL DEFAULT 'Pending',
+  `status` enum('Pending','Processing','Shipped','Picked-up','Delivered','Refunded') NOT NULL DEFAULT 'Pending',
   `payment_method` varchar(20) NOT NULL DEFAULT 'cod',
   `payment_status` enum('Pending','Paid','Failed','Refunded') NOT NULL DEFAULT 'Pending',
   `payment_ref` varchar(120) DEFAULT NULL,
   `paid_at` timestamp NULL DEFAULT NULL,
   `tracking_number` varchar(80) DEFAULT NULL,
   `address` varchar(255) DEFAULT NULL,
+  `delivery_lat` decimal(9,6) DEFAULT NULL,
+  `delivery_lng` decimal(9,6) DEFAULT NULL,
+  `location_accuracy_m` int(10) UNSIGNED DEFAULT NULL,
   `return_status` enum('None','Requested','Refunded') NOT NULL DEFAULT 'None',
   `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
   `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp()
@@ -184,7 +188,7 @@ INSERT INTO `products` (`id`, `name`, `sku`, `category`, `price`, `unit`, `min_q
 (1, 'Wash & Fold - Regular', 'LT-WF-REG', 'Wash & Fold', 250.00, 'kg', 1.00, 0, 0, 'basket', 'Neatly folded clean clothes in a laundry basket', '2026-11-18 16:42:30', '2026-11-22 15:44:02'),
 (2, 'Wash & Fold - Express', 'LT-WF-EXP', 'Wash & Fold', 150.00, 'kg', 1.00, 0, 0, 'express', 'Folded clothes with an express lightning badge', '2026-11-18 16:42:30', '2026-11-22 15:44:02'),
 (7, 'Towels & Linens', 'LT-BED-TWL', 'Bedding & Linens', 60.00, 'pc', 1.00, 79, 20, 'towel', 'Stack of clean folded towels', '2026-11-18 16:42:30', '2026-11-22 07:01:57'),
-(8, 'Laundry Bag', 'LT-BAG-001', 'Supplies', 95.00, 'pc', 18.50, 20, 8, 'bag', 'Reusable laundry bag for customer orders', '2026-11-18 16:42:30', '2026-11-22 07:05:50'),
+(8, 'Laundry Bag', 'LT-BAG-001', 'Supplies', 95.00, 'pc', 1.00, 20, 8, 'bag', 'Reusable laundry bag for customer orders', '2026-11-18 16:42:30', '2026-11-22 07:05:50'),
 (9, 'Liquid Detergent 1L', 'LT-SUP-DET', 'Supplies', 120.00, 'pack', 1.00, 30, 8, 'detergent', 'Bottle of liquid laundry detergent', '2026-11-18 16:42:30', '2026-11-18 16:42:30'),
 (10, 'Fabric Conditioner 1L', 'LT-SUP-FAB', 'Supplies', 85.00, 'pack', 1.00, 24, 8, 'softener', 'Bottle of fabric conditioner', '2026-11-18 16:42:30', '2026-11-22 16:26:23');
 
@@ -240,6 +244,23 @@ INSERT INTO `promos` (`id`, `title`, `description`, `discount_percent`, `start_d
 (2, 'Christmas Promo', 'Fresh clothes for the holidays: book a Wash & Dry visit and save.', 25.00, '2026-12-20', '2026-12-25', 1, '2026-11-22 15:44:02');
 
 --
+-- Table structure for table `push_subscriptions` (web push notifications: one row per device)
+--
+
+CREATE TABLE `push_subscriptions` (
+  `id` int(10) UNSIGNED NOT NULL,
+  `role` enum('admin','customer') NOT NULL,
+  `user_id` int(10) UNSIGNED NOT NULL,
+  `endpoint_hash` char(64) NOT NULL,
+  `endpoint` text NOT NULL,
+  `p256dh` varchar(255) NOT NULL,
+  `auth_key` varchar(255) NOT NULL,
+  `created_at` timestamp NOT NULL DEFAULT current_timestamp()
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- --------------------------------------------------------
+
+--
 -- Indexes for dumped tables
 --
 
@@ -288,6 +309,14 @@ ALTER TABLE `product_variants`
   ADD KEY `product_id` (`product_id`);
 
 --
+-- Indexes for table `push_subscriptions`
+--
+ALTER TABLE `push_subscriptions`
+  ADD PRIMARY KEY (`id`),
+  ADD UNIQUE KEY `uq_endpoint` (`endpoint_hash`),
+  ADD KEY `idx_role_user` (`role`,`user_id`);
+
+--
 -- Indexes for table `promos`
 --
 ALTER TABLE `promos`
@@ -334,6 +363,12 @@ ALTER TABLE `product_variants`
   MODIFY `id` int(10) UNSIGNED NOT NULL AUTO_INCREMENT, AUTO_INCREMENT=15;
 
 --
+-- AUTO_INCREMENT for table `push_subscriptions`
+--
+ALTER TABLE `push_subscriptions`
+  MODIFY `id` int(10) UNSIGNED NOT NULL AUTO_INCREMENT;
+
+--
 -- AUTO_INCREMENT for table `promos`
 --
 ALTER TABLE `promos`
@@ -361,6 +396,11 @@ ALTER TABLE `order_items`
 --
 ALTER TABLE `product_variants`
   ADD CONSTRAINT `product_variants_ibfk_1` FOREIGN KEY (`product_id`) REFERENCES `products` (`id`) ON DELETE CASCADE;
+--
+-- Wash & Fold lines are appointments (booked by date, no checkout, no total)
+--
+UPDATE `orders` SET `order_type`='booking' WHERE `id` IN (SELECT DISTINCT `order_id` FROM `order_items` WHERE `unit`='kg');
+
 COMMIT;
 
 /*!40101 SET CHARACTER_SET_CLIENT=@OLD_CHARACTER_SET_CLIENT */;

@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import './styles.css';
 import ProductArt from './ProductArt.jsx';
 import Icon from './Icon.jsx';
+import { pushState, enablePush, disablePush, syncPush, registerWorker, sendTestPush } from './push.js';
 
 const API = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
 const TOKEN_KEY = 'gardenCustomerToken';
@@ -14,7 +15,7 @@ const fmtNum = q => (Number(q) % 1 === 0 ? String(Number(q)) : Number(q).toFixed
 const qtyLabel = (q, u) => `${fmtNum(q)} ${unitWord(u)}`;
 const priceLabel = (price, u) => `${peso(price)} / ${unitWord(u)}`;
 const PAY_ICON = { gcash: 'wallet', maya: 'wallet', grabpay: 'wallet', card: 'card', cod: 'cash' };
-const PAY_NAME = { gcash: 'GCash', maya: 'Maya', grabpay: 'GrabPay', card: 'Credit / debit card', cod: 'Cash payment' };
+const PAY_NAME = { gcash: 'GCash', maya: 'Maya', grabpay: 'GrabPay', card: 'Credit / debit card', cod: 'Pay at the store' };
 const SHOP = { phone: '09123456789', address: 'Diversion Road, Ubaliw, Polangui, Albay' };
 const MAX_BOOKING_DAYS = 60;
 const r2 = n => Math.round(Number(n) * 100) / 100;
@@ -31,6 +32,15 @@ const lineTotals = (item, promos) => {
   const promo = item.unit === 'kg' ? bestPromo(promos, item.bookingDate) : null;
   return { gross, promo, net: r2(gross * (1 - (promo ? promo.pct : 0) / 100)) };
 };
+// Geolocation Web API messages. Each failure has its own text so the customer always knows what to do next.
+const GEO_HELP = {
+  denied: ['Location access is blocked', 'No problem: you can still order by typing your address below. To use your location, tap the lock icon next to the web address, set Location to Allow, then press the button again.'],
+  timeout: ['Could not find you in time', 'Your device took too long to answer. Move near a window or turn on GPS, then try again, or type your address below.'],
+  unavailable: ['Location is not available', 'Your device could not work out where you are. Turn on location services or type your address below.'],
+  insecure: ['Location needs a secure page', 'Browsers only share location on HTTPS or localhost pages. Type your address below instead.'],
+  unsupported: ['This browser cannot share location', 'Type your address below to continue.']
+};
+const osmLink = (lat, lng) => `https://www.openstreetmap.org/?mlat=${lat}&mlon=${lng}#map=18/${lat}/${lng}`;
 const phPhoneOk = v => /^(?:\+?63|0)9\d{9}$/.test(String(v || '').replace(/[\s\-()]/g, ''));
 
 // Password box with a show/hide eye button.
@@ -40,6 +50,78 @@ function PasswordInput({ className = '', ...props }) {
     <input {...props} type={show ? 'text' : 'password'}/>
     <button type="button" className="pw-toggle" onClick={() => setShow(v => !v)} aria-label={show ? 'Hide password' : 'Show password'} aria-pressed={show} title={show ? 'Hide password' : 'Show password'}><Icon name={show ? 'eyeoff' : 'eye'} size={19}/></button>
   </span>;
+}
+
+const PUSH_HELP = {
+  insecure: ['Notifications need a secure page', 'Browsers only allow notifications on HTTPS or localhost pages.'],
+  unsupported: ['This browser cannot show notifications', 'Try a recent version of Chrome, Edge, Firefox or Safari (on iPhone, add the site to your Home Screen first).'],
+  denied: ['Notifications are blocked', 'Tap the lock icon next to the web address, set Notifications to Allow, then reload this page.']
+};
+const BOOKING_NOTE = {
+  Pending: 'Bring your laundry to the shop on your visit date. We weigh it and you pay in cash there.',
+  Processing: 'Your laundry is being washed, dried and folded.',
+  'Picked-up': 'Your laundry was picked up. Thank you for choosing GARDEN Laundry Hub!',
+  Delivered: 'Your laundry was delivered. Thank you!',
+  Refunded: 'This appointment was refunded.'
+};
+
+// Turn web push notifications on or off for this browser. Each failure explains what to do next.
+function NotifyCard({ status, busy, message, onEnable, onDisable, onTest, compact = false }) {
+  const help = PUSH_HELP[status];
+  return <section className={compact ? 'notify-card compact' : 'security-card notify-card'} aria-live="polite">
+    <div className="security-icon" aria-hidden="true"><Icon name="bell" size={22}/></div>
+    <div>
+      <h2>{status === 'on' ? 'Order notifications are on' : 'Get notified about your laundry'}</h2>
+      <p>{status === 'on' ? 'We will notify this device when your appointment or order is processing, picked up, delivered or refunded.' : 'Allow notifications and we will tell you the moment your laundry or order moves to the next step, even when this page is closed.'}</p>
+      {help && <div className="geo-help" role="status"><Icon name="alert" size={16}/><div><b>{help[0]}</b><small>{help[1]}</small></div></div>}
+      {message && <p className="form-error" role="alert">{message}</p>}
+      <div className="notify-actions">
+        {(status === 'off') && <button className="button primary" disabled={busy} onClick={onEnable}>{busy ? 'Please wait…' : 'Turn on notifications'}</button>}
+        {status === 'on' && <><button className="button secondary" disabled={busy} onClick={onTest}>Send a test</button><button className="text-button" disabled={busy} onClick={onDisable}>Turn off</button></>}
+      </div>
+    </div>
+  </section>;
+}
+
+// Appointment form: Wash & Fold is booked by date. There is no cart, no checkout and no payment.
+function BookingSheet({ booking, user, busy, error, onClose, onConfirm }) {
+  const [phone, setPhone] = useState(user?.phone || '');
+  const { product, variant, date } = booking;
+  const promo = booking.promo;
+  return <div className="sheet-backdrop" role="presentation" onClick={onClose}>
+    <form className="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" onClick={e => e.stopPropagation()} onSubmit={e => { e.preventDefault(); onConfirm(phone); }}>
+      <span className="eyebrow">APPOINTMENT</span>
+      <h2 id="sheet-title">Confirm your booking</h2>
+      <div className="sheet-summary">
+        <div><small>Service</small><b>{product.name.replace('Wash & Fold', 'Wash & Dry')}{extraVariant(product.name, variant)}</b></div>
+        <div><small>Visit date</small><b>{fmtDate(date)}</b></div>
+        <div><small>Rate</small><b>{priceLabel(product.price, product.unit)}</b></div>
+        {promo && <div><small>Promo</small><b>{promo.title} · {fmtPct(promo.pct)} off</b></div>}
+      </div>
+      <p className="sheet-note"><Icon name="check" size={15}/> No payment now. Bring your laundry on your visit date; we weigh it and you pay in cash at the shop.</p>
+      <label>Mobile number (Philippines)<input type="tel" inputMode="tel" autoComplete="tel" value={phone} onChange={e => setPhone(e.target.value)} required placeholder="09XX XXX XXXX"/></label>
+      {error && <p className="form-error" role="alert">{error}</p>}
+      <button className="button primary full btn-icon" disabled={busy}><Icon name="calendar" size={17}/>{busy ? 'Booking…' : 'Confirm appointment'}</button>
+      <button type="button" className="button secondary full" onClick={onClose} disabled={busy}>Cancel</button>
+    </form>
+  </div>;
+}
+
+// The Wash & Fold variants are named like the service itself (Regular / Express), so only show a variant that adds information.
+const extraVariant = (name, variant) => variant && !String(name).toLowerCase().includes(String(variant).toLowerCase()) ? ` · ${variant}` : '';
+
+function BookingCard({ o }) {
+  const line = o.lines[0] || {};
+  const cash = o.paymentStatus === 'Paid';
+  return <article className="order-card booking-card">
+    <div className="order-card-head"><div><small>APPOINTMENT</small><b>{o.orderNumber}</b></div><span className={`status-chip status-${String(o.status).toLowerCase()}`}>{o.status}</span></div>
+    <div className="order-lines">
+      <div><span>{String(line.name || 'Wash & Dry').replace('Wash & Fold', 'Wash & Dry')}{extraVariant(line.name, line.variant)}{line.bookingDate ? <em className="line-note"><Icon name="calendar" size={12}/> Visit {fmtDate(line.bookingDate)}</em> : null}{line.discountPct > 0 ? <em className="line-note promo-note"><Icon name="tag" size={12}/> {line.promoTitle || 'Promo'} · {fmtPct(line.discountPct)} off</em> : null}</span><b>{peso(line.unitPrice)} / kg</b></div>
+      <small className="weigh-note">{BOOKING_NOTE[o.status] || BOOKING_NOTE.Pending}</small>
+    </div>
+    <div className="order-pay"><span className={`pay-chip pay-status-${cash ? 'paid' : String(o.paymentStatus).toLowerCase()}`}>{cash ? 'Cash received' : o.paymentStatus === 'Refunded' ? 'Refunded' : 'Pay at the shop'}</span></div>
+    <div className="order-card-foot"><span>Booked {new Date(o.createdAt).toLocaleDateString('en-PH', { year: 'numeric', month: 'short', day: 'numeric' })}</span><b className="no-total">{cash ? 'Paid in cash' : 'No payment yet'}</b></div>
+  </article>;
 }
 
 function App() {
@@ -68,6 +150,13 @@ function App() {
   const [payMethod, setPayMethod] = useState('gcash');
   const [payingOrder, setPayingOrder] = useState(null);
   const [payBusy, setPayBusy] = useState(false);
+  const [geo, setGeo] = useState({ status: 'idle' });
+  const [booking, setBooking] = useState(null);
+  const [bookingBusy, setBookingBusy] = useState(false);
+  const [bookingError, setBookingError] = useState('');
+  const [pushStatus, setPushStatus] = useState('off');
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushMessage, setPushMessage] = useState('');
 
   const request = (url, options = {}, activeToken = token) => fetch(url, {
     ...options,
@@ -88,6 +177,8 @@ function App() {
   };
   const refreshLive = () => {
     loadCatalog(true);
+    const t = localStorage.getItem(TOKEN_KEY);
+    if (t) loadOrders(t).catch(() => {});
     fetch(`${API}/store/promos`).then(r => r.json()).then(d => Array.isArray(d) && setPromos(d)).catch(() => {});
   };
 
@@ -140,14 +231,37 @@ function App() {
     return () => { clearInterval(timer); document.removeEventListener('visibilitychange', onVisible); };
   }, []);
 
+  // Service worker + notification state; tapping a notification opens the Orders page.
+  useEffect(() => {
+    registerWorker().then(() => pushState()).then(setPushStatus);
+    const openOrders = () => {
+      const t = localStorage.getItem(TOKEN_KEY);
+      if (t) { setPage('Orders'); loadOrders(t).catch(() => {}); } else { setReturnAfterAuth('Orders'); setPage('SignIn'); }
+    };
+    const wanted = new URLSearchParams(window.location.search).get('page');
+    if (wanted === 'Orders') { window.history.replaceState({}, '', window.location.pathname); openOrders(); }
+    const onMessage = e => { if (e.data && e.data.type === 'open-page') openOrders(); };
+    navigator.serviceWorker?.addEventListener('message', onMessage);
+    return () => navigator.serviceWorker?.removeEventListener('message', onMessage);
+  }, []);
+  useEffect(() => { if (token) syncPush(API, '/store/push', token); }, [token]);
+
+  const turnOnPush = async () => {
+    setPushBusy(true); setPushMessage('');
+    try { setPushStatus(await enablePush(API, '/store/push', token)); toast('Notifications are on.'); }
+    catch (e) { setPushMessage(e.message); setPushStatus(await pushState()); }
+    finally { setPushBusy(false); }
+  };
+  const turnOffPush = async () => { setPushBusy(true); setPushMessage(''); try { setPushStatus(await disablePush(API, '/store/push', token)); } finally { setPushBusy(false); } };
+  const testPush = async () => { setPushBusy(true); setPushMessage(''); try { await sendTestPush(API, '/store/push', token); toast('Test notification sent.'); } catch (e) { setPushMessage(e.message); } finally { setPushBusy(false); } };
+  const notifyProps = { status: pushStatus, busy: pushBusy, message: pushMessage, onEnable: turnOnPush, onDisable: turnOffPush, onTest: testPush };
+
   const visibleProducts = useMemo(() => category === 'All' ? products : products.filter(p => p.category === category), [products, category]);
   const cartCount = cart.length;
   const total = r2(cart.reduce((s, i) => s + lineTotals(i, promos).net, 0));
   const grossTotal = r2(cart.reduce((s, i) => s + lineTotals(i, promos).gross, 0));
   const discountTotal = r2(grossTotal - total);
-  const hasBooking = cart.some(i => i.unit === 'kg');
-  const onlyBookings = cart.length > 0 && cart.every(i => i.unit === 'kg');
-  const effectiveMethod = hasBooking ? 'cod' : payMethod;
+  const effectiveMethod = payMethod;
 
   const toast = message => { setNotice(message); window.setTimeout(() => setNotice(''), 2500); };
   const openAccountPage = destination => {
@@ -157,32 +271,58 @@ function App() {
     if (destination === 'Profile') loadProfile(token).catch(e => setError(e.message));
   };
 
-  const addToCart = (product, variant, qty, bookingDate = '') => {
-    const isService = product.unit === 'kg';
-    if (isService && !bookingDate) { toast('Pick the date you will visit the shop first.'); return; }
-    const key = `${product.id}:${variant || ''}:${bookingDate}`;
-    if (isService && cart.some(i => i.key === key)) { toast(`${product.name} is already booked for that date.`); return; }
-    const amount = isService ? (product.minQty || 1) : (Number(qty) || product.minQty || 1);
+  // Supplies go to the cart. Wash & Fold never does: it is booked as an appointment (see startBooking).
+  const addToCart = (product, variant, qty) => {
+    const key = `${product.id}:${variant || ''}`;
+    const amount = Number(qty) || product.minQty || 1;
     setCart(current => {
       const found = current.find(i => i.key === key);
       if (found) return current.map(i => i.key === key ? { ...i, quantity: Math.min(i.quantity + amount, Math.min(i.stock, 99)) } : i);
-      return [...current, { key, productId: product.id, name: product.name, price: product.price, stock: product.stock, unit: product.unit, minQty: product.minQty, imageKey: product.imageKey, alt: product.alt_text || product.name, variant: variant || '', bookingDate, quantity: isService ? amount : Math.min(amount, product.stock) }];
+      return [...current, { key, productId: product.id, name: product.name, price: product.price, stock: product.stock, unit: product.unit, minQty: product.minQty, imageKey: product.imageKey, alt: product.alt_text || product.name, variant: variant || '', quantity: Math.min(amount, product.stock) }];
     });
-    toast(isService ? `${product.name} booked for ${fmtDate(bookingDate)}.` : `${product.name} (${qtyLabel(amount, product.unit)}) added to cart.`);
+    toast(`${product.name} (${qtyLabel(amount, product.unit)}) added to cart.`);
   };
-  const changeBookingDate = (key, date) => setCart(current => {
-    const item = current.find(i => i.key === key);
-    if (!item || !date) return current;
-    const newKey = `${item.productId}:${item.variant}:${date}`;
-    if (current.some(i => i.key === newKey && i.key !== key)) return current.filter(i => i.key !== key);
-    return current.map(i => i.key === key ? { ...i, bookingDate: date, key: newKey } : i);
-  });
+  const startBooking = (product, variant, date) => {
+    if (!date) { toast('Pick the date you will visit the shop first.'); return; }
+    setBookingError('');
+    setBooking({ product, variant, date, promo: bestPromo(promos, date) });
+    if (!token || !user) { setReturnAfterAuth('Shop'); setAuthMode('signin'); setError(''); setPage('SignIn'); toast('Sign in to confirm your appointment.'); }
+  };
+  const confirmBooking = async phone => {
+    setBookingBusy(true); setBookingError('');
+    try {
+      if (!phPhoneOk(phone)) throw new Error('Enter a valid Philippine mobile number, for example 09171234567.');
+      const response = await request(`${API}/store/bookings`, { method: 'POST', body: JSON.stringify({ productId: booking.product.id, bookingDate: booking.date, variant: booking.variant || undefined, phone }) });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || 'Your appointment could not be saved.');
+      setBooking(null); setUser(u => ({ ...u, phone })); await loadOrders(token);
+      setOrderResult(data); setPage('Confirmation');
+    } catch (e) { setBookingError(e.message); }
+    finally { setBookingBusy(false); }
+  };
   const changeQuantity = (key, delta) => setCart(current => current.map(i => {
     if (i.key !== key) return i;
     const max = Math.min(i.stock, i.unit === 'kg' ? 50 : 99);
     const next = Math.round((i.quantity + delta * stepOf(i.unit)) * 10) / 10;
     return { ...i, quantity: Math.max(i.minQty || 1, Math.min(max, next)) };
   }));
+  // Geolocation Web API: asks the browser for the customer's position (the browser shows its own permission prompt).
+  const locateMe = () => {
+    if (!('geolocation' in navigator)) { setGeo({ status: 'unsupported' }); return; }
+    if (!window.isSecureContext) { setGeo({ status: 'insecure' }); return; }
+    setGeo({ status: 'locating' });
+    navigator.geolocation.getCurrentPosition(async pos => {
+      const { latitude: lat, longitude: lng, accuracy } = pos.coords;
+      setGeo({ status: 'ok', lat, lng, accuracy: Math.round(accuracy), filled: false });
+      try {
+        const response = await request(`${API}/store/geocode/reverse?lat=${lat}&lng=${lng}`);
+        const data = await response.json();
+        if (response.ok && data.address) { setCustomer(cur => ({ ...cur, address: data.address })); setGeo(g => g.status === 'ok' ? { ...g, filled: true } : g); }
+      } catch { /* the address can always be typed */ }
+    }, err => setGeo({ status: err.code === 1 ? 'denied' : err.code === 3 ? 'timeout' : 'unavailable' }),
+    { enableHighAccuracy: true, timeout: 12000, maximumAge: 60000 });
+  };
+  const clearLocation = () => setGeo({ status: 'idle' });
   const removeItem = key => setCart(current => current.filter(i => i.key !== key));
   const updateCustomer = e => setCustomer({ ...customer, [e.target.name]: e.target.value });
   const updateAuthForm = e => setAuthForm({ ...authForm, [e.target.name]: e.target.value });
@@ -238,13 +378,13 @@ function App() {
     e.preventDefault(); setCheckoutBusy(true); setError('');
     try {
       if (!phPhoneOk(customer.phone)) throw new Error('Enter a valid Philippine mobile number, for example 09171234567.');
-      if (!onlyBookings && !String(customer.address || '').trim()) throw new Error('Please enter a delivery address for your supplies.');
+      if (effectiveMethod !== 'cod' && !String(customer.address || '').trim()) throw new Error('Please enter a delivery address, or choose to pay and pick up at the store.');
       const response = await request(`${API}/store/orders`, {
-        method: 'POST', body: JSON.stringify({ phone: customer.phone, address: customer.address, paymentMethod: effectiveMethod, items: cart.map(i => ({ productId: i.productId, quantity: i.quantity, variant: i.variant, bookingDate: i.bookingDate || undefined })) })
+        method: 'POST', body: JSON.stringify({ phone: customer.phone, address: customer.address, paymentMethod: effectiveMethod, location: effectiveMethod !== 'cod' && geo.status === 'ok' ? { lat: geo.lat, lng: geo.lng, accuracy: geo.accuracy } : undefined, items: cart.map(i => ({ productId: i.productId, quantity: i.quantity, variant: i.variant })) })
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.message || 'Order could not be placed.');
-      setCart([]); await Promise.all([loadCatalog(), loadOrders(token)]);
+      setCart([]); setGeo({ status: 'idle' }); await Promise.all([loadCatalog(), loadOrders(token)]);
       continueToPayment(data);
     } catch (e2) { setError(e2.message); }
     finally { setCheckoutBusy(false); }
@@ -295,34 +435,30 @@ function App() {
 
       {page === 'Shop' && <>
         <PromoBanner promos={promos} onBook={() => document.getElementById('catalog')?.scrollIntoView({ behavior: 'smooth' })}/>
-        <div className="section-heading" id="catalog"><div><span className="eyebrow">OUR CATALOG</span><h2>Book a service or shop supplies</h2></div><span className="result-count">{visibleProducts.length} items</span></div>
+        <div className="section-heading" id="catalog"><div><span className="eyebrow">OUR CATALOG</span><h2>Book an appointment or shop supplies</h2></div><span className="result-count">{visibleProducts.length} items</span></div>
         <div className="category-strip" role="group" aria-label="Filter by category">{categories.map(c => <button key={c} className={category === c ? 'category active' : 'category'} onClick={() => setCategory(c)}>{c}</button>)}</div>
-        {loading ? <div className="state-card">Loading live catalog…</div> : error && !products.length ? <div className="state-card error-state" role="alert"><b>Catalog unavailable</b><p>{error}</p><button className="button secondary" onClick={() => loadCatalog()}>Try again</button></div> : visibleProducts.length === 0 ? <div className="state-card">No in-stock items in this category right now.</div> : <div className="product-grid">{visibleProducts.map(p => <ProductCard key={p.id} product={p} promos={promos} onAdd={addToCart}/>)}</div>}
+        {loading ? <div className="state-card">Loading live catalog…</div> : error && !products.length ? <div className="state-card error-state" role="alert"><b>Catalog unavailable</b><p>{error}</p><button className="button secondary" onClick={() => loadCatalog()}>Try again</button></div> : visibleProducts.length === 0 ? <div className="state-card">No in-stock items in this category right now.</div> : <div className="product-grid">{visibleProducts.map(p => <ProductCard key={p.id} product={p} promos={promos} onAdd={addToCart} onBook={startBooking}/>)}</div>}
       </>}
 
       {page === 'Cart' && <>
-        <div className="page-title"><span className="eyebrow">YOUR SELECTION</span><h1>Your cart</h1><p>Review quantities before checkout.</p></div>
-        {cart.length === 0 ? <div className="state-card"><div className="empty-icon" aria-hidden="true"><ProductArt name="basket" size="72"/></div><h2>Your cart is empty</h2><p>Add a service or supply to get started.</p><button className="button primary" onClick={() => setPage('Shop')}>Browse catalog</button></div> : <>
-          <div className="cart-list">{cart.map(i => { const t = lineTotals(i, promos); const isService = i.unit === 'kg'; return <article className="cart-item" key={i.key}>
+        <div className="page-title"><span className="eyebrow">YOUR SELECTION</span><h1>Cart</h1><p>Supplies only. Wash &amp; Dry is booked as an appointment from the Book tab, with no payment needed.</p></div>
+        {cart.length === 0 ? <div className="state-card"><div className="empty-icon" aria-hidden="true"><ProductArt name="basket" size="72"/></div><h2>Your cart is empty</h2><p>Add supplies to get started, or book a Wash &amp; Dry appointment.</p><button className="button primary" onClick={() => setPage('Shop')}>Browse catalog</button></div> : <>
+          <div className="cart-list">{cart.map(i => <article className="cart-item" key={i.key}>
             <div className="mini-art"><ProductArt name={i.imageKey} label={i.alt}/></div>
             <div className="cart-info">
               <b>{i.name}</b>
-              <small>{i.variant ? `${i.variant} · ` : ''}{priceLabel(i.price, i.unit)}{isService ? ` · ${fmtNum(i.quantity)} kg minimum` : ''}</small>
-              {isService ? <>
-                <label className="cart-date"><span><Icon name="calendar" size={13}/> Visit date</span><input type="date" value={i.bookingDate} min={isoToday()} max={addDaysIso(isoToday(), MAX_BOOKING_DAYS)} onChange={e => changeBookingDate(i.key, e.target.value)} aria-label={`Visit date for ${i.name}`}/></label>
-                {t.promo && <span className="promo-chip"><Icon name="tag" size={12}/> {t.promo.title} · {fmtPct(t.promo.pct)} off</span>}
-              </> : <div className="quantity" role="group" aria-label={`Quantity of ${i.name}`}>
+              <small>{i.variant ? `${i.variant} · ` : ''}{priceLabel(i.price, i.unit)}</small>
+              <div className="quantity" role="group" aria-label={`Quantity of ${i.name}`}>
                 <button onClick={() => changeQuantity(i.key, -1)} disabled={i.quantity <= (i.minQty || 1)} aria-label={`Decrease ${i.name}`}><Icon name="minus" size={16}/></button>
                 <span aria-live="polite">{qtyLabel(i.quantity, i.unit)}</span>
                 <button onClick={() => changeQuantity(i.key, 1)} disabled={i.quantity >= Math.min(i.stock, 99)} aria-label={`Increase ${i.name}`}><Icon name="plus" size={16}/></button>
-              </div>}
+              </div>
             </div>
-            <div className="cart-side">{t.promo && <s className="was-price">{peso(t.gross)}</s>}<strong>{peso(t.net)}</strong><button className="remove" onClick={() => removeItem(i.key)} aria-label={`Remove ${i.name}`} title="Remove"><Icon name="trash" size={17}/></button></div>
-          </article>; })}</div>
+            <div className="cart-side"><strong>{peso(lineTotals(i, promos).net)}</strong><button className="remove" onClick={() => removeItem(i.key)} aria-label={`Remove ${i.name}`} title="Remove"><Icon name="trash" size={17}/></button></div>
+          </article>)}</div>
           <div className="summary-card">
-            {discountTotal > 0 && <div className="summary-line"><span>Promo discount</span><b className="small discount">−{peso(discountTotal)}</b></div>}
-            <div><span>{hasBooking ? 'Estimated total' : 'Subtotal'}</span><b>{peso(total)}</b></div>
-            <small>{hasBooking ? 'Wash & Dry is billed per kilo. Your laundry is weighed at the shop on your visit date, and the final amount is based on the real weight.' : 'Final total is calculated and validated by the server.'}</small>
+            <div><span>Subtotal</span><b>{peso(total)}</b></div>
+            <small>Final total is calculated and validated by the server. Pay online (GCash, Maya, GrabPay, card) or pay at the store.</small>
             <button className="button primary full btn-icon" onClick={startCheckout}><Icon name="lock" size={17}/> Continue to checkout</button>
             <p className="fine-print">Sign in is required so your orders are saved to your account.</p>
           </div>
@@ -346,29 +482,34 @@ function App() {
       {page === 'Checkout' && <>
         <button className="back-link" onClick={() => setPage('Cart')}><Icon name="back" size={15}/> Back to cart</button><div className="page-title"><span className="eyebrow">SECURE ORDER DETAILS</span><h1>Checkout</h1><p>Confirm your delivery address before placing your order.</p></div>
         <div className="checkout-customer"><span className="avatar">{(user?.fullName || 'C').slice(0,1).toUpperCase()}</span><div><b>{user?.fullName}</b><small>{user?.email} · {user?.phone || 'Add a phone number in your profile'}</small></div><button className="text-button" onClick={() => openAccountPage('Profile')}>Edit profile</button></div>
-        <div className="checkout-total"><span>{cartCount} item{cartCount === 1 ? '' : 's'} · {hasBooking ? 'Estimated total' : 'Order total'}</span><b>{peso(total)}</b></div>
-        {payConfig.mode === 'sandbox' && <p className="sandbox-banner"><Icon name="alert" size={16}/> Test mode: online payments are simulated and no real money is charged.</p>}
+        <div className="checkout-total"><span>{cartCount} item{cartCount === 1 ? '' : 's'} · Order total</span><b>{peso(total)}</b></div>
+        {payConfig.mode === 'sandbox' && <p className="sandbox-banner"><Icon name="alert" size={16}/> Test mode: online payments are simulated. </p>}
         <form className="checkout-form" onSubmit={placeOrder}>
           <label>Mobile number (Philippines)<input name="phone" type="tel" autoComplete="tel" value={customer.phone} onChange={updateCustomer} required placeholder="09XX XXX XXXX" inputMode="tel"/></label>
-          {hasBooking && <ul className="booking-list" aria-label="Your bookings">{cart.filter(i => i.unit === 'kg').map(i => <li key={i.key}><Icon name="calendar" size={15}/><span><b>{i.name}</b> · visit on {fmtDate(i.bookingDate)}</span></li>)}</ul>}
-          <label>{onlyBookings ? 'Address (optional, you will drop off at the shop)' : 'Delivery address'}<input name="address" autoComplete="street-address" value={customer.address} onChange={updateCustomer} required={!onlyBookings} placeholder="House, street, barangay, town"/></label>
-          {hasBooking ? <div className="pay-fieldset booking-pay"><span className="pay-group-title">Payment</span><div className="pay-option selected"><span className="pay-badge pay-cod"><Icon name="cash" size={18}/></span><span className="pay-text"><b>Pay at the shop</b><small>Bring your laundry on the visit date. We weigh it and you pay the final amount at the counter.</small></span><span className="pay-check" aria-hidden="true"><Icon name="check" size={15}/></span></div>{!onlyBookings && <p className="field-help">Supplies in this order are paid the same way, in cash. To pay supplies online, order them separately.</p>}</div> : <fieldset className="pay-fieldset">
+          {effectiveMethod !== 'cod' && <div className={`geo-box geo-${geo.status}`} aria-live="polite">
+            <button type="button" className="button secondary full btn-icon geo-button" onClick={locateMe} disabled={geo.status === 'locating'}><Icon name="pin" size={17}/>{geo.status === 'locating' ? 'Finding your location…' : geo.status === 'ok' ? 'Update my location' : 'Use my current location'}</button>
+            {geo.status === 'ok' && <div className="geo-result"><Icon name="check" size={16}/><div><b>Location pinned</b><small>Accuracy about {geo.accuracy} m · {geo.lat.toFixed(5)}, {geo.lng.toFixed(5)}</small>{geo.filled ? <small>Address filled in below. Please add your house number or landmark.</small> : <small>Please type your full address below.</small>}<span className="geo-links"><a href={osmLink(geo.lat, geo.lng)} target="_blank" rel="noopener noreferrer">Check on map</a><button type="button" className="text-button" onClick={clearLocation}>Remove pin</button></span></div></div>}
+            {GEO_HELP[geo.status] && <div className="geo-help" role="status"><Icon name="alert" size={16}/><div><b>{GEO_HELP[geo.status][0]}</b><small>{GEO_HELP[geo.status][1]}</small></div></div>}
+            {geo.status === 'idle' && <small className="field-help geo-note">Optional. Your browser will ask for permission first, and your location is only saved with this order.</small>}
+          </div>}
+          <label>{effectiveMethod === 'cod' ? 'Address (optional, you will pick up at the store)' : 'Delivery address'}<input name="address" autoComplete="street-address" value={customer.address} onChange={updateCustomer} required={effectiveMethod !== 'cod'} placeholder="House, street, barangay, town"/></label>
+          <fieldset className="pay-fieldset">
             <legend>Payment method</legend>
             <p className="field-help">Philippines only · all payments are in Philippine pesos (PHP).</p>
-            {[['E-wallet', ['gcash', 'maya', 'grabpay']], ['Card', ['card']], ['Pay in cash', ['cod']]].map(([group, ids]) => <div className="pay-group" key={group}>
+            {[['E-wallet', ['gcash', 'maya', 'grabpay']], ['Card', ['card']], ['Pay at the store', ['cod']]].map(([group, ids]) => <div className="pay-group" key={group}>
               <span className="pay-group-title">{group}</span>
               {ids.map(id => <label key={id} className={payMethod === id ? 'pay-option selected' : 'pay-option'}>
                 <input type="radio" name="paymentMethod" value={id} checked={payMethod === id} onChange={() => setPayMethod(id)}/>
                 <span className={`pay-badge pay-${id}`}><Icon name={PAY_ICON[id]} size={18}/></span>
-                <span className="pay-text"><b>{PAY_NAME[id]}</b><small>{id === 'card' ? 'Visa or Mastercard, credit or debit' : id === 'cod' ? 'Pay the rider or the shop when you receive your laundry' : `Pay with your ${PAY_NAME[id]} account`}</small></span>
+                <span className="pay-text"><b>{PAY_NAME[id]}</b><small>{id === 'card' ? 'Visa or Mastercard, credit or debit' : id === 'cod' ? 'Pick up your order and pay in cash at GARDEN Laundry Hub' : `Pay with your ${PAY_NAME[id]} account`}</small></span>
                 <span className="pay-check" aria-hidden="true">{payMethod === id && <Icon name="check" size={15}/>}</span>
               </label>)}
             </div>)}
             {payMethod !== 'cod' && <p className="secure-note"><Icon name="shield" size={15}/> You will finish paying on a secure payment page. We never see or store your card or wallet details.</p>}
-          </fieldset>}
+          </fieldset>
           {error && <p className="form-error" role="alert">{error}</p>}
-          <button className="button primary full btn-icon" disabled={checkoutBusy || cart.length === 0}>{checkoutBusy ? 'Placing order…' : onlyBookings ? `Confirm booking · from ${peso(total)}` : effectiveMethod === 'cod' ? `Place order · ${peso(total)}` : `Place order & pay · ${peso(total)}`}</button>
-          <p className="fine-print">Your order appears as Pending in the GARDEN Laundry Hub admin dashboard. Supplies stock is checked by the server when the order is saved.</p>
+          <button className="button primary full btn-icon" disabled={checkoutBusy || cart.length === 0}>{checkoutBusy ? 'Placing order…' : effectiveMethod === 'cod' ? `Place order · pay at store · ${peso(total)}` : `Place order & pay · ${peso(total)}`}</button>
+          <p className="fine-print">Your order appears as Pending in the GARDEN Laundry Hub admin dashboard. Stock is checked by the server when the order is saved.</p>
         </form>
       </>}
 
@@ -383,22 +524,33 @@ function App() {
         <button className="text-button" onClick={() => { setPayingOrder(null); setPage('Orders'); }}>Pay later</button>
       </section>}
 
-      {page === 'Confirmation' && <section className="confirmation">
+      {page === 'Confirmation' && (orderResult?.isBooking ? <section className="confirmation">
+        <div className="success-icon" aria-hidden="true"><Icon name="calendar" size={30}/></div>
+        <span className="eyebrow">APPOINTMENT BOOKED</span>
+        <h1>See you soon!</h1>
+        <p>Bring your laundry to the shop on your visit date. We weigh it and you pay in cash there. No payment is needed now.</p>
+        <div className="order-number"><small>APPOINTMENT NUMBER</small><b>{orderResult.orderNumber}</b><span className="pending-chip">Pending</span></div>
+        <div className="booking-summary"><div><small>Service</small><b>{String(orderResult.serviceName || '').replace('Wash & Fold', 'Wash & Dry')}</b></div><div><small>Visit date</small><b>{fmtDate(orderResult.bookingDate)}</b></div>{orderResult.promoTitle && <div><small>Promo</small><b>{orderResult.promoTitle} · {fmtPct(orderResult.discountPct)} off</b></div>}<div><small>Payment</small><b>Cash at the shop</b></div></div>
+        {pushStatus !== 'on' && <NotifyCard {...notifyProps} compact/>}
+        <button className="button primary full" onClick={() => openAccountPage('Orders')}>View my orders</button>
+        <button className="button secondary full continue-shop" onClick={() => { setPage('Home'); setOrderResult(null); }}>Back to home</button>
+      </section> : <section className="confirmation">
         {orderResult?.paymentStatus === 'Failed' ? <div className="success-icon failed" aria-hidden="true"><Icon name="alert" size={30}/></div> : <div className="success-icon" aria-hidden="true"><Icon name="check" size={30}/></div>}
         <span className="eyebrow">{orderResult?.paymentStatus === 'Paid' ? 'PAYMENT RECEIVED' : orderResult?.paymentStatus === 'Failed' ? 'PAYMENT NOT COMPLETED' : 'ORDER RECEIVED'}</span>
         <h1>{orderResult?.paymentStatus === 'Failed' ? 'Almost there' : 'Thank you!'}</h1>
-        <p>{orderResult?.paymentStatus === 'Paid' ? 'Your payment was confirmed. The team will start processing your order.' : orderResult?.paymentStatus === 'Failed' ? 'Your order is saved but the payment did not go through. You can try again from your orders.' : orderResult?.paymentMethod && orderResult.paymentMethod !== 'cod' ? 'Your order is saved and is waiting for your payment to be confirmed.' : orderResult?.hasBooking ? 'Your booking is confirmed. Bring your laundry to the shop on your chosen date. We will weigh it and you pay the final amount at the counter.' : 'Your order was submitted successfully. Please prepare cash for the rider or the shop.'}</p>
+        <p>{orderResult?.paymentStatus === 'Paid' ? 'Your payment was confirmed. The team will start processing your order.' : orderResult?.paymentStatus === 'Failed' ? 'Your order is saved but the payment did not go through. You can try again from your orders.' : orderResult?.paymentMethod && orderResult.paymentMethod !== 'cod' ? 'Your order is saved and is waiting for your payment to be confirmed.' : 'Your order was submitted successfully. Pick it up and pay in cash at the store.'}</p>
         {orderResult?.paymentError && <p className="form-error" role="alert">{orderResult.paymentError}</p>}
-        <div className="order-number"><small>ORDER NUMBER</small><b>{orderResult?.orderNumber}</b><span className="pending-chip">Pending</span><span className={`pay-chip pay-status-${String(orderResult?.paymentStatus || 'Pending').toLowerCase()}`}>{PAY_NAME[orderResult?.paymentMethod] || 'Payment'} · {orderResult?.paymentStatus === 'Paid' ? 'Paid' : orderResult?.paymentStatus === 'Failed' ? 'Payment failed' : orderResult?.paymentMethod === 'cod' ? (orderResult?.hasBooking ? 'Pay at the shop' : 'Pay on delivery') : 'Awaiting payment'}</span></div>
-        <div className="confirmation-total"><span>{orderResult?.hasBooking ? 'Estimated total' : 'Order total'}</span><b>{peso(orderResult?.total)}</b></div>
+        <div className="order-number"><small>ORDER NUMBER</small><b>{orderResult?.orderNumber}</b><span className="pending-chip">Pending</span><span className={`pay-chip pay-status-${String(orderResult?.paymentStatus || 'Pending').toLowerCase()}`}>{PAY_NAME[orderResult?.paymentMethod] || 'Payment'} · {orderResult?.paymentStatus === 'Paid' ? 'Paid' : orderResult?.paymentStatus === 'Failed' ? 'Payment failed' : orderResult?.paymentMethod === 'cod' ? 'Pay at the store' : 'Awaiting payment'}</span></div>
+        <div className="confirmation-total"><span>Order total</span><b>{peso(orderResult?.total)}</b></div>
+        {pushStatus !== 'on' && <NotifyCard {...notifyProps} compact/>}
         <button className="button primary full" onClick={() => openAccountPage('Orders')}>View my orders</button>
         <button className="button secondary full continue-shop" onClick={() => { setPage('Home'); setOrderResult(null); }}>Back to home</button>
-      </section>}
+      </section>)}
 
       {page === 'Orders' && <>
-        <div className="page-title"><span className="eyebrow">YOUR PURCHASES</span><h1>Order history</h1><p>Track the status of orders placed with your account.</p></div>
+        <div className="page-title"><span className="eyebrow">PURCHASES</span><h1>Order history</h1><p>Track the status of orders placed with your account.</p></div>
         {error && <p className="form-error" role="alert">{error}</p>}
-        {orders.length === 0 ? <div className="state-card"><div className="empty-icon" aria-hidden="true"><Icon name="receipt" size={34}/></div><h2>No orders yet</h2><p>Your orders will appear here after you check out.</p><button className="button primary" onClick={() => setPage('Shop')}>Start shopping</button></div> : <div className="orders-list">{orders.map(o => <article className="order-card" key={o.id}><div className="order-card-head"><div><small>ORDER NUMBER</small><b>{o.orderNumber}</b></div><span className={`status-chip status-${String(o.status).toLowerCase()}`}>{o.status}</span></div><div className="order-lines">{o.lines.map((line,idx)=><div key={`${o.id}-${idx}`}><span>{line.name}{line.variant ? ` · ${line.variant}` : ''} · {qtyLabel(line.quantity, line.unit)} × {peso(line.unitPrice)}{line.bookingDate ? <em className="line-note"><Icon name="calendar" size={12}/> Visit {fmtDate(line.bookingDate)}</em> : null}{line.discountPct > 0 ? <em className="line-note promo-note"><Icon name="tag" size={12}/> {line.promoTitle || 'Promo'} · {fmtPct(line.discountPct)} off</em> : null}</span><b>{peso(line.subtotal)}</b></div>)}{o.lines.some(l => l.unit === 'kg') && o.paymentStatus !== 'Paid' && <small className="weigh-note">Final amount is set once your laundry is weighed at the shop.</small>}</div><div className="order-pay"><span className={`pay-chip pay-status-${String(o.paymentStatus).toLowerCase()}`}>{PAY_NAME[o.paymentMethod] || 'Payment'} · {o.paymentStatus === 'Pending' && o.paymentMethod === 'cod' ? 'Pay on delivery' : o.paymentStatus === 'Pending' ? 'Awaiting payment' : o.paymentStatus}</span>{['Pending', 'Failed'].includes(o.paymentStatus) && o.paymentMethod !== 'cod' && o.status !== 'Refunded' && <button className="button primary pay-now" disabled={payBusy} onClick={() => payNow(o)}>Pay now</button>}</div><div className="order-card-foot"><span>{new Date(o.createdAt).toLocaleDateString('en-PH',{year:'numeric',month:'short',day:'numeric'})}{o.trackingNumber ? ` · Tracking: ${o.trackingNumber}` : ''}</span><b>{peso(o.total)}</b></div></article>)}</div>}
+        {orders.length === 0 ? <div className="state-card"><div className="empty-icon" aria-hidden="true"><Icon name="receipt" size={34}/></div><h2>No orders yet</h2><p>Your appointments and orders will appear here.</p><button className="button primary" onClick={() => setPage('Shop')}>Book or shop now</button></div> : <div className="orders-list">{orders.map(o => o.orderType === 'booking' ? <BookingCard key={o.id} o={o}/> : <article className="order-card" key={o.id}><div className="order-card-head"><div><small>ORDER NUMBER</small><b>{o.orderNumber}</b></div><span className={`status-chip status-${String(o.status).toLowerCase()}`}>{o.status}</span></div><div className="order-lines">{o.lines.map((line,idx)=><div key={`${o.id}-${idx}`}><span>{line.name}{line.variant ? ` · ${line.variant}` : ''} · {qtyLabel(line.quantity, line.unit)} × {peso(line.unitPrice)}</span><b>{peso(line.subtotal)}</b></div>)}</div><div className="order-pay"><span className={`pay-chip pay-status-${String(o.paymentStatus).toLowerCase()}`}>{PAY_NAME[o.paymentMethod] || 'Payment'} · {o.paymentStatus === 'Pending' && o.paymentMethod === 'cod' ? 'Pay at the store' : o.paymentStatus === 'Pending' ? 'Awaiting payment' : o.paymentStatus}</span>{['Pending', 'Failed'].includes(o.paymentStatus) && o.paymentMethod !== 'cod' && o.status !== 'Refunded' && <button className="button primary pay-now" disabled={payBusy} onClick={() => payNow(o)}>Pay now</button>}</div><div className="order-card-foot"><span>{new Date(o.createdAt).toLocaleDateString('en-PH',{year:'numeric',month:'short',day:'numeric'})}{o.trackingNumber ? ` · Tracking: ${o.trackingNumber}` : ''}</span><b>{peso(o.total)}</b></div></article>)}</div>}
       </>}
 
       {page === 'Profile' && <>
@@ -414,6 +566,7 @@ function App() {
           <button className="button primary full" disabled={profileBusy}>{profileBusy ? 'Saving…' : 'Save profile'}</button>
         </form>
         <section className="security-card"><div className="security-icon" aria-hidden="true"><Icon name="shield" size={22}/></div><div><h2>Sign-in security</h2><p>Your password is verified by the server and stored as a bcrypt hash. Keep it private and use a unique password.</p><div className="security-status"><span className="status-dot"></span> Password sign-in enabled</div><div className="biometric-note"><b>Device biometrics / passkeys</b><p>{window.isSecureContext && window.PublicKeyCredential ? 'This browser supports passkey features, but passkey registration and server verification are not configured in this project yet.' : 'Passkeys usually require a supported browser and a secure context (HTTPS or localhost). Passkey registration and server verification are not configured in this project yet.'}</p></div></div></section>
+        <NotifyCard {...notifyProps}/>
         <button className="button secondary full signout-button" onClick={signOut}>Sign out</button>
       </>}
     </main>
@@ -424,33 +577,35 @@ function App() {
       <button className={page === 'Orders' || page === 'Confirmation' || page === 'SandboxPay' ? 'bottom-item selected' : 'bottom-item'} onClick={() => openAccountPage('Orders')}><span><Icon name="receipt" size={24}/></span><small>Orders</small></button>
       <button className={page === 'Profile' ? 'bottom-item selected' : 'bottom-item'} onClick={() => openAccountPage('Profile')}><span><Icon name="user" size={24}/></span><small>{user ? 'Profile' : 'Sign in'}</small></button>
     </nav>
+    {booking && user && page === 'Shop' && <BookingSheet booking={booking} user={user} busy={bookingBusy} error={bookingError} onClose={() => setBooking(null)} onConfirm={confirmBooking}/>}
     {notice && <div className="toast" role="status">{notice}</div>}
   </div>;
 }
 
-function ProductCard({ product, promos, onAdd }) {
+function ProductCard({ product, promos, onAdd, onBook }) {
   const [variant, setVariant] = useState(product.variants?.[0] || '');
   const [date, setDate] = useState('');
   const min = product.minQty || 1;
   const isService = product.unit === 'kg';
   const promo = isService ? bestPromo(promos, date) : null;
-  const startPrice = r2(r2(product.price * min) * (1 - (promo ? promo.pct : 0) / 100));
   const today = isoToday();
   return <article className="product-card">
     <div className="product-art">
       <span className="product-category">{product.category}</span>
       <ProductArt name={product.imageKey} label={product.alt_text || product.name} className="product-picture"/>
-      <span className="stock-tag">{isService ? 'Book by date' : `${fmtNum(product.stock)} in stock`}</span>
+      {isService ? <span className="stock-tag">Appointment</span> : <span className="stock-tag">{`${fmtNum(product.stock)} in stock`}</span>}
     </div>
     <div className="product-details">
       <h3>{product.name}</h3>
       <p className="sku">SKU {product.sku}</p>
       <p className="unit-price"><strong>{peso(product.price)}</strong><span> / {unitWord(product.unit)}</span></p>
-      {isService && <p className="rate-note">{fmtNum(min)} kg minimum · billed by real weight at the shop</p>}
+      {isService && <p className="rate-note">Book a visit date. No payment now: we weigh your laundry at the shop and you pay there.</p>}
       {product.variants?.length > 0 && !isService && <label className="variant-label">Option<select value={variant} onChange={e => setVariant(e.target.value)} aria-label={`Choose variant for ${product.name}`}>{product.variants.map(v => <option key={v} value={v}>{v}</option>)}</select></label>}
       {isService && <label className="date-label"><span><Icon name="calendar" size={14}/> Choose your visit date</span><input type="date" value={date} min={today} max={addDaysIso(today, MAX_BOOKING_DAYS)} onChange={e => setDate(e.target.value)} aria-label={`Visit date for ${product.name}`}/></label>}
       {promo && <span className="promo-chip"><Icon name="tag" size={12}/> {promo.title} · {fmtPct(promo.pct)} off</span>}
-      <button className="add-button" onClick={() => onAdd(product, variant, isService ? min : 1, isService ? date : '')} disabled={!isService && product.stock < min} aria-label={isService ? `Book ${product.name}` : `Add ${product.name} to cart`}><Icon name={isService ? 'calendar' : 'cart'} size={16}/><span>{isService ? (date ? `Book · from ${peso(startPrice)}` : 'Pick a date to book') : 'Add to cart'}</span></button>
+      {isService
+        ? <button className="add-button" onClick={() => onBook(product, product.variants?.[0] || '', date)} aria-label={`Book ${product.name} appointment`}><Icon name="calendar" size={16}/><span>{date ? 'Book appointment' : 'Pick a date to book'}</span></button>
+        : <button className="add-button" onClick={() => onAdd(product, variant, 1)} disabled={product.stock < min} aria-label={`Add ${product.name} to cart`}><Icon name="cart" size={16}/><span>Add to cart</span></button>}
     </div>
   </article>;
 }
@@ -477,7 +632,7 @@ function PromoBanner({ promos, onBook }) {
 // Landing page: logo, what the shop does, how booking works, and how to reach the shop.
 function Landing({ products, promos, onBook }) {
   const services = products.filter(p => p.unit === 'kg');
-  const steps = [['Pick a date', 'Choose Regular or Express Wash & Dry and the day you will visit.'], ['Drop off', 'Bring your laundry to the shop on your booked date.'], ['We wash, dry & fold', 'Your clothes are weighed, cleaned, dried and neatly folded.'], ['Pay & pick up', 'Pay by the kilo at the counter when you collect.']];
+  const steps = [['Book a date', 'Choose Regular or Express Wash & Dry and the day you will visit. No payment needed to book.'], ['Drop off', 'Bring your laundry to the shop on your booked date.'], ['We wash, dry & fold', 'Your clothes are weighed, cleaned, dried and neatly folded.'], ['Pay & pick up', 'Pay in cash by the kilo at the shop when you collect.']];
   return <div className="landing">
     <section className="landing-hero">
       <img className="landing-logo" src="/garden-logo.png" alt="GARDEN Laundry Hub logo: wash, dry, fold" width="615" height="281"/>
