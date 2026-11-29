@@ -138,4 +138,3 @@ Methods: **GCash, Maya, GrabPay, credit/debit card (Visa/Mastercard)** and **cas
 - On the customer site, pick a visit date and tap **Book appointment**. There is no cart, no checkout and no payment. The booking goes straight to **Orders** as an *Appointment* (Pending).
 - In the admin **Orders** screen an appointment has no total. Statuses: Pending, Processing, Picked-up, Delivered, Refunded. Main actions: **Cash received**, **Picked-up**, **Refund**.
 - Other products (supplies, towels) still use the cart and checkout: pay online (GCash, Maya, GrabPay, card) or **pay at the store**. Supply orders also have the Shipped status.
-- Admin **Catalog**: the Wash & Fold inventory list no longer shows a Stock column.
